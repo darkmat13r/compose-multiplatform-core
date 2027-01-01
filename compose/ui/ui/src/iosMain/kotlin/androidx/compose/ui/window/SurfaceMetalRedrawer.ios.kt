@@ -143,6 +143,9 @@ internal class SurfaceMetalRedrawer(
             attr = dispatch_queue_attr_make_with_qos_class(null, QOS_CLASS_USER_INTERACTIVE, 0)
         )
 
+    /** Bounds the GPU memory [context] caches; every use of [context] goes through it. */
+    private val cacheManager = GpuResourceCacheManager(context, renderingQueue)
+
     var maximumFramesPerSecond: NSInteger = 0
 
     // https://youtrack.jetbrains.com/issue/CMP-9722
@@ -262,7 +265,9 @@ internal class SurfaceMetalRedrawer(
         check(NSThread.isMainThread) { "SurfaceMetalRedrawer.drainSkiaSurfaces() must be called on main thread" }
         awaitRenderingQueueTasksCompletion()
         metalLayer.drainDrawables()
-        disposeDrawableAssociatedResources(metalLayer.drawablesGeneration.toInt())
+        cacheManager.withContext(isFrame = false) {
+            disposeDrawableAssociatedResources(metalLayer.drawablesGeneration.toInt())
+        }
     }
 
     override fun dispose() {
@@ -282,6 +287,7 @@ internal class SurfaceMetalRedrawer(
         caDisplayLink?.invalidate()
         caDisplayLink = null
 
+        cacheManager.dispose()
         awaitRenderingQueueTasksCompletion()
         disposeDrawableAssociatedResources(null)
         pictureRecorder.close()
@@ -518,7 +524,11 @@ internal class SurfaceMetalRedrawer(
         }
     }
 
-    private fun renderAndPresentFrame(frame: Frame) {
+    private fun renderAndPresentFrame(frame: Frame) = cacheManager.withContext {
+        renderAndPresentFrameLocked(frame)
+    }
+
+    private fun renderAndPresentFrameLocked(frame: Frame) {
         disposeDrawableAssociatedResources(generation = metalLayer.drawablesGeneration.toInt())
 
         val drawable = trace("MetalRedrawer:draw:nextDrawable") {
