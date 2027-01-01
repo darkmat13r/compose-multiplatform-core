@@ -136,6 +136,10 @@ internal class SurfaceMetalRedrawer(
      * from the main thread. See [awaitRenderingQueueTasksCompletion].
      * - [disposeDrawableAssociatedResources] is used to clear skia surfaces, associated with
      * drawables. Call it in a thread-safe way.
+     * - [GpuResourceCacheManager] schedules cache purges on this queue by itself (on a timer and on
+     * memory warnings), so waiting for the queue no longer excludes every use of [context]. Every
+     * use of [context] and of the Skia surfaces therefore goes through [GpuResourceCacheManager.withContext],
+     * which takes the lock the purges take.
      */
     private val renderingQueue =
         dispatch_queue_create(
@@ -249,7 +253,9 @@ internal class SurfaceMetalRedrawer(
                     setNeedsRedraw()
                 } else {
                     awaitRenderingQueueTasksCompletion()
-                    disposeDrawableAssociatedResources(metalLayer.drawablesGeneration.toInt())
+                    cacheManager.withContext(isFrame = false) {
+                        disposeDrawableAssociatedResources(metalLayer.drawablesGeneration.toInt())
+                    }
                     // If an application enters the background, synchronously wait for inflightCommandBuffersGroup, as per
                     // https://developer.apple.com/documentation/metal/gpu_devices_and_work_submission/preparing_your_metal_app_to_run_in_the_background?language=objc
                     // Set the expiration time to 1 second to ensure that the main thread does not get stuck when the app is suspended.
