@@ -68,6 +68,9 @@ internal class LegacyMetalRedrawer(
         ?: throw IllegalStateException("CAMetalLayer.device can not be null")
     private val queue = getCachedCommandQueue(device)
     private val context = DirectContext.makeMetal(device.objcPtr(), queue.objcPtr())
+
+    /** Bounds the GPU memory [context] caches. This redrawer encodes on the main thread, so purges run there too. */
+    private val cacheManager = GpuResourceCacheManager(context, dispatch_get_main_queue())
     private var lastRenderTimestamp: NSTimeInterval = CACurrentMediaTime()
     private val pictureRecorder = PictureRecorder()
 
@@ -201,6 +204,7 @@ internal class LegacyMetalRedrawer(
         caDisplayLink?.invalidate()
         caDisplayLink = null
 
+        cacheManager.dispose()
         pictureRecorder.close()
         context.close()
     }
@@ -263,7 +267,7 @@ internal class LegacyMetalRedrawer(
         try {
             lastRenderTimestamp = maxOf(targetTimestamp, lastRenderTimestamp)
 
-            autoreleasepool {
+            cacheManager.withContext { autoreleasepool {
                 val (width, height) = metalLayer.drawableSize.useContents {
                     width.roundToInt() to height.roundToInt()
                 }
@@ -388,7 +392,7 @@ internal class LegacyMetalRedrawer(
                         }
                     }
                 }
-            }
+            } }
         } finally {
             isDrawRecursiveCall = false
         }
