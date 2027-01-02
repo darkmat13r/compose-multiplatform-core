@@ -19,7 +19,7 @@ package androidx.compose.ui.window
 import kotlinx.cinterop.ExperimentalForeignApi
 import org.jetbrains.skia.DirectContext
 import platform.Foundation.NSBundle
-import platform.Foundation.NSLock
+import platform.Foundation.NSRecursiveLock
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSNumber
 import platform.Foundation.NSOperationQueue
@@ -55,13 +55,19 @@ internal class GpuResourceCacheManager(
     private val context: DirectContext,
     private val renderingQueue: dispatch_queue_t,
 ) {
-    private val lock = NSLock()
+    // Recursive: a frame holds the lock across UIKit callbacks (present, the legacy
+    // redrawer's transaction), and one of them may deactivate, drain or dispose this
+    // same redrawer on the same thread. A plain lock would deadlock there. A purge or
+    // trim that gets the lock while a block is running on this thread (a nested run loop)
+    // is put off until the block has finished: it never runs inside a frame.
+    private val lock = NSRecursiveLock()
     private val limit: Long = configuredLimitBytes()
 
     // Guarded by [lock].
     private var isDisposed = false
     private var framesDrawn = 0L
     private var isIdleTrimScheduled = false
+    private var blockDepth = 0
 
     private val observers: List<Any>
 
@@ -84,10 +90,12 @@ internal class GpuResourceCacheManager(
      */
     fun <T> withContext(isFrame: Boolean = true, block: () -> T): T {
         lock.lock()
+        blockDepth++
         try {
             if (isFrame) framesDrawn++
             return block()
         } finally {
+            blockDepth--
             val shouldSchedule = isFrame && !isDisposed && !isIdleTrimScheduled
             if (shouldSchedule) isIdleTrimScheduled = true
             val frames = framesDrawn
@@ -115,7 +123,7 @@ internal class GpuResourceCacheManager(
             val reschedule: Long?
             try {
                 if (isDisposed) return@dispatch_after
-                if (framesDrawn == framesAtSchedule) {
+                if (blockDepth == 0 && framesDrawn == framesAtSchedule) {
                     isIdleTrimScheduled = false
                     trimLocked(limit / IDLE_TRIM_DIVISOR)
                     reschedule = null
@@ -131,11 +139,16 @@ internal class GpuResourceCacheManager(
 
     private fun purgeTo(targetBytes: Long) {
         lock.lock()
+        val shouldRetry: Boolean
         try {
-            if (!isDisposed) trimLocked(targetBytes)
+            // With the recursive lock held, a running block can only be on this thread.
+            shouldRetry = !isDisposed && blockDepth > 0
+            if (!isDisposed && blockDepth == 0) trimLocked(targetBytes)
         } finally {
             lock.unlock()
         }
+        // Reached from a nested run loop inside a frame: try again once the frame is done.
+        if (shouldRetry) dispatch_async(renderingQueue) { purgeTo(targetBytes) }
     }
 
     private fun trimLocked(targetBytes: Long) {
